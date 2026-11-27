@@ -1,0 +1,57 @@
+# BurnGate GitHub Action — DRAFT v0.1 (2026-11-27, not yet published)
+#
+# Runs the BurnGate deterministic engine INSIDE the customer's CI runner.
+# Customer code never leaves their runner: the only network call is an
+# optional license check to the BurnGate license Worker (key + org + repo
+# only, no source code). If that call fails, the scan still runs
+# (fail-open) and the report says licenseStatus UNKNOWN — a BurnGate
+# outage must never break a customer's CI.
+#
+# License enforcement is advisory by design (see README.md): the Action
+# code is visible in the runner, so a determined user can remove the
+# check. Enforcement rests on conscience + updates/support, not DRM.
+#
+# Usage (customer workflow, after this repo is published as e.g.
+# burngate/burngate-action):
+#   - uses: burngate/burngate-action@v1
+#     with:
+#       license-key: ${{ secrets.BURNGATE_LICENSE_KEY }}
+name: "BurnGate PR scan"
+description: "Deterministic AI-cost / auth-guard / leaked-key scan for Next.js PRs. Warn-only by default."
+author: "BurnGate"
+branding:
+  icon: "shield"
+  color: "green"
+inputs:
+  license-key:
+    description: "BurnGate license key (Creem). Without it the scan still runs locally, but no PR comment is posted and the report is marked unlicensed."
+    required: false
+    default: ""
+  license-worker-url:
+    description: "License Worker base URL, e.g. https://license.burngate.dev (no trailing slash). Empty = skip the license check."
+    required: false
+    default: ""
+  fail-on-high:
+    description: "Exit non-zero when at least one HIGH-severity finding exists. Default false (warn-only, per contract mode READ_ONLY_WARN)."
+    required: false
+    default: "false"
+  paths:
+    description: "Space-separated glob roots to scan, relative to the repo root. Default scans the whole repo."
+    required: false
+    default: "."
+  report-path:
+    description: "Where to write the ScanReport JSON."
+    required: false
+    default: "burngate-report.json"
+runs:
+  using: "composite"
+  steps:
+    - name: Run BurnGate scan
+      shell: bash
+      env:
+        INPUT_LICENSE_KEY: ${{ inputs.license-key }}
+        INPUT_LICENSE_WORKER_URL: ${{ inputs.license-worker-url }}
+        INPUT_FAIL_ON_HIGH: ${{ inputs.fail-on-high }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+      run: node "${{ github.action_path }}/run.mjs"
