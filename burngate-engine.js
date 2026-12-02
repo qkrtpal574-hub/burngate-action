@@ -8,9 +8,9 @@
   // ---- contract (engine-contract-v2.ts, spec 0.2.0) ----
   var ENGINE_VERSION = "0.2.0";
   var RULE_VERSIONS = {
-    "OG-COST-01": "1.1.0",
-    "OG-AUTH-02": "1.1.0",
-    "OG-KEY-03": "1.1.0"
+    "OG-COST-01": "1.3.0",
+    "OG-AUTH-02": "1.3.0",
+    "OG-KEY-03": "1.4.0"
   };
   var HARD_LIMITS = {
     MAX_FILES: 100,
@@ -23,11 +23,11 @@
   };
   var RULE_LIMIT_NOTES = {
     "OG-COST-01":
-      "Static structural check only; dynamic option wrappers or external gateway timeouts cannot be verified statically.",
+      "Static structural check only; option caps passed via a same-file spread object are verified, and SDK calls inside a self-recursive function with no numeric bound are flagged, but dynamic option wrappers, imported option objects, or external gateway timeouts cannot be verified statically. Mutual recursion is not traced.",
     "OG-AUTH-02":
-      "Single-file Route Handler analysis; global middleware.ts auth or upstream WAF rate limits are not evaluated.",
+      "Single-file Route Handler analysis; global middleware.ts auth or upstream WAF rate limits are not evaluated. A guard call whose result is discarded (a bare statement) does not count as a guard for value-returning guards.",
     "OG-KEY-03":
-      "Detects literal key prefixes (including keys split across concatenated string literals) and client-side server-SDK imports; keys assembled from variables or fetched at runtime are out of scope."
+      "Detects literal key prefixes (including keys split across concatenated string literals, and keys assembled from same-file string constants) and client-side server-SDK imports, including Vercel AI SDK provider packages (e.g. @ai-sdk/openai); client hooks @ai-sdk/react and ai/react are excluded. A key-shaped token inside a URL value or an obvious placeholder (angle-bracketed, or a body of one repeated character) is not a key. Keys assembled from imported or runtime variables, or fetched at runtime, are out of scope."
   };
 
   function notRunReport(target, errorCode, error, durationMs) {
@@ -122,6 +122,30 @@
     var raw = (lines[lc.line - 1] || "").trim();
     return raw.length > 200 ? raw.slice(0, 200) : raw;
   }
+  // Secret shapes masked in EVERY finding's snippet (round-4 M-03;
+  // mirror of maskSnippetSecrets in rules/util.ts). First six mirror
+  // KEY_PATTERNS below; sk-ant- and Bearer come from the landing
+  // page's existing mask list. Masking form matches redact().
+  var SNIPPET_SECRET_PATTERNS = [
+    /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g,
+    /AIza[A-Za-z0-9_-]{20,}/g,
+    /ghp_[A-Za-z0-9]{20,}/g,
+    /github_pat_[A-Za-z0-9_]{20,}/g,
+    /xai-[A-Za-z0-9]{20,}/g,
+    /AKIA[0-9A-Z]{16}/g,
+    /sk-ant-[A-Za-z0-9_-]{20,}/g,
+    /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g
+  ];
+  function maskSnippetSecrets(text) {
+    var out = text;
+    SNIPPET_SECRET_PATTERNS.forEach(function (re) {
+      re.lastIndex = 0;
+      out = out.replace(re, function (tok) {
+        return /^Bearer/i.test(tok) ? "Bearer …REDACTED" : tok.slice(0, 7) + "…REDACTED";
+      });
+    });
+    return out;
+  }
   function makeFinding(ruleId, filePath, content, index, severity, confidence, why, fix, snippetOverride) {
     var lc = lineAndColumn(content, index);
     return {
@@ -132,7 +156,7 @@
       filePath: filePath,
       line: lc.line,
       column: lc.column,
-      evidenceSnippet: snippetOverride !== undefined ? snippetOverride : snippetLine(content, index),
+      evidenceSnippet: maskSnippetSecrets(snippetOverride !== undefined ? snippetOverride : snippetLine(content, index)),
       whyItCostsMoneyOrBreaks: why,
       concreteFix: fix,
       checkLimitNote: RULE_LIMIT_NOTES[ruleId]
@@ -359,6 +383,27 @@
     { kind: "anthropic", re: /\.messages\s*\.\s*create\s*(?:\?\.)?\s*\(/g },
     { kind: "gemini", re: /\.generateContent(?:Stream)?\s*(?:\?\.)?\s*\(/g }
   ];
+  var VERCEL_AI_CORE_FNS = ["streamText", "generateText", "streamObject", "generateObject"];
+  function vercelAiImportedNames(content) {
+    var names = {};
+    function collect(list, sep) {
+      list.split(",").forEach(function (part) {
+        var t = part.trim();
+        if (!t) return;
+        var mm =
+          sep === "as"
+            ? /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(t)
+            : /^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/.exec(t);
+        if (mm && VERCEL_AI_CORE_FNS.indexOf(mm[1]) !== -1) names[mm[2] || mm[1]] = true;
+      });
+    }
+    var m;
+    var importRe = /import\s*\{([^}]*)\}\s*from\s*['"]ai['"]/g;
+    while ((m = importRe.exec(content)) !== null) collect(m[1], "as");
+    var requireRe = /(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*['"]ai['"]\s*\)/g;
+    while ((m = requireRe.exec(content)) !== null) collect(m[1], "colon");
+    return Object.keys(names);
+  }
   function findSdkCalls(content) {
     var masked = maskNonCode(content);
     var calls = [];
@@ -369,6 +414,14 @@
         calls.push({ kind: entry.kind, index: m.index, openParen: m.index + m[0].length - 1 });
       }
     });
+    vercelAiImportedNames(content).forEach(function (name) {
+      var esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      var re = new RegExp("\\b" + esc + "\\s*\\(", "g");
+      var m;
+      while ((m = re.exec(masked)) !== null) {
+        calls.push({ kind: "vercel-ai", index: m.index, openParen: m.index + m[0].length - 1 });
+      }
+    });
     calls.sort(function (a, b) { return a.index - b.index; });
     return calls;
   }
@@ -376,7 +429,8 @@
     "openai-chat": ["max_completion_tokens", "max_tokens"],
     "openai-responses": ["max_output_tokens"],
     anthropic: ["max_tokens"],
-    gemini: ["maxOutputTokens"]
+    gemini: ["maxOutputTokens"],
+    "vercel-ai": ["maxOutputTokens", "maxTokens"]
   };
   function hasCapToken(argsText, kind) {
     var masked = maskNonCode(argsText);
@@ -384,13 +438,32 @@
       return new RegExp("\\b" + tok + "\\s*(?::|[,}])").test(masked);
     });
   }
+  function hasCapTokenWithSpread(content, argsText, kind) {
+    if (hasCapToken(argsText, kind)) return true;
+    var maskedArgs = maskNonCode(argsText);
+    var maskedContent = maskNonCode(content);
+    var spreadRe = /\.\.\.\s*([A-Za-z_$][\w$]*)/g;
+    var m;
+    while ((m = spreadRe.exec(maskedArgs)) !== null) {
+      var esc = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      var decl = new RegExp("(?:const|let|var)\\s+" + esc + "\\s*=\\s*\\{").exec(maskedContent);
+      if (!decl) continue;
+      var openBrace = decl.index + decl[0].length - 1;
+      var close = findMatching(maskedContent, openBrace, "{", "}");
+      if (close === -1) continue;
+      if (hasCapToken(maskedContent.slice(openBrace + 1, close), kind)) return true;
+    }
+    return false;
+  }
   var SDK_IMPORT_RE =
-    /from\s+['"](?:openai|@anthropic-ai\/sdk|@google\/generative-ai)(?:\/[^'"]*)?['"]|require\(\s*['"](?:openai|@anthropic-ai\/sdk|@google\/generative-ai)(?:\/[^'"]*)?['"]\s*\)/;
+    /from\s+['"](?:openai|@anthropic-ai\/sdk|@google\/generative-ai)(?:\/[^'"]*)?['"]|from\s+['"]ai['"]|from\s+['"]@ai-sdk\/(?!react(?:['"]|\/))[^'"]+['"]|require\(\s*['"](?:openai|@anthropic-ai\/sdk|@google\/generative-ai)(?:\/[^'"]*)?['"]\s*\)|require\(\s*['"]ai['"]\s*\)|require\(\s*['"]@ai-sdk\/(?!react(?:['"]|\/))[^'"]+['"]\s*\)/;
   function usesPaidSdk(content) {
     return (
       findSdkCalls(content).length > 0 ||
       SDK_IMPORT_RE.test(content) ||
-      /\bnew\s+(?:OpenAI|Anthropic|GoogleGenerativeAI|GoogleGenAI)\s*\(/.test(content)
+      /\bnew\s+(?:OpenAI|Anthropic|GoogleGenerativeAI|GoogleGenAI)\s*\(/.test(content) ||
+      /\b(?:createOpenAI|createAnthropic|createGoogleGenerativeAI)\s*\(/.test(content) ||
+      /\b(?:openai|anthropic)\s*\(\s*['"]/.test(content)
     );
   }
 
@@ -399,14 +472,82 @@
     "openai-chat": "OpenAI chat.completions.create",
     "openai-responses": "OpenAI responses.create",
     anthropic: "Anthropic messages.create",
-    gemini: "Gemini generateContent"
+    gemini: "Gemini generateContent",
+    "vercel-ai": "Vercel AI SDK call (streamText/generateText/streamObject/generateObject)"
   };
+  // ROUND-4 EXPERIMENT B (limit 1, cost-bad-17): self-recursive
+  // functions whose repetition is governed only by runtime data.
+  // Deterministic approximation: a named function that (a) contains
+  // an SDK call, (b) calls itself inside its own body, and (c) has NO
+  // numeric bound anywhere in the body — no comparison of an
+  // identifier against a numeric literal or against an identifier
+  // declared as a numeric const in this file. Any numeric bound
+  // suppresses the flag (bounded recursion is legitimate). Mutual
+  // recursion (A->B->A) is NOT traced and stays a limitation.
+  function findUnboundedRecursiveCalls(content) {
+    var masked = maskNonCode(content);
+    var flagged = {};
+    var calls = findSdkCalls(content);
+    if (calls.length === 0) return flagged;
+    var numericConsts = {};
+    var m;
+    var numDeclRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\d/g;
+    while ((m = numDeclRe.exec(masked)) !== null) numericConsts[m[1]] = true;
+    function hasNumericBound(bodyText) {
+      if (/\b[A-Za-z_$][\w$.]*\s*(?:>=|<=|>|<|===|!==|==|!=)\s*\d/.test(bodyText)) return true;
+      if (/\d\s*(?:>=|<=|>|<|===|!==|==|!=)\s*[A-Za-z_$]/.test(bodyText)) return true;
+      var names = Object.keys(numericConsts);
+      for (var i = 0; i < names.length; i++) {
+        var esc = names[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp("\\b[A-Za-z_$][\\w$.]*\\s*(?:>=|<=|>|<|===|!==|==|!=)\\s*" + esc + "\\b").test(bodyText)) return true;
+        if (new RegExp("\\b" + esc + "\\s*(?:>=|<=|>|<|===|!==|==|!=)\\s*[A-Za-z_$]").test(bodyText)) return true;
+      }
+      return false;
+    }
+    // Body start for declarations: a TS return-type annotation may sit
+    // between the parameter list / arrow and the body, so locate the
+    // first '{' that precedes any ';' (a ';' first means an overload
+    // signature or abstract declaration — no body to scan).
+    function declBody(from) {
+      var brace = masked.indexOf("{", from);
+      var semi = masked.indexOf(";", from);
+      if (brace === -1 || (semi !== -1 && semi < brace)) return null;
+      return bodySpan(masked, brace);
+    }
+    var bodies = [];
+    var fnRe = /(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g;
+    while ((m = fnRe.exec(masked)) !== null) {
+      var openParen = m.index + m[0].length - 1;
+      var closeParen = findMatching(masked, openParen, "(", ")");
+      if (closeParen === -1) continue;
+      var b = declBody(closeParen + 1);
+      if (b) bodies.push({ name: m[1], start: b.start, end: b.end });
+    }
+    var arrowRe = /(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)(?:\s*:[^\n=]*?)?\s*=>/g;
+    while ((m = arrowRe.exec(masked)) !== null) {
+      var ab = bodySpan(masked, m.index + m[0].length);
+      bodies.push({ name: m[1], start: ab.start, end: ab.end });
+    }
+    for (var fi = 0; fi < bodies.length; fi++) {
+      var fn = bodies[fi];
+      var bodyText = masked.slice(fn.start, fn.end + 1);
+      var fesc = fn.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (!new RegExp("\\b" + fesc + "\\s*\\(").test(bodyText)) continue; // no self-call
+      if (hasNumericBound(bodyText)) continue; // bounded recursion
+      for (var ci = 0; ci < calls.length; ci++) {
+        var c = calls[ci];
+        if (c.index >= fn.start && c.index <= fn.end) flagged[c.index] = true;
+      }
+    }
+    return flagged;
+  }
   function scanCost(filePath, content) {
     var findings = [];
     var loops = findInfiniteLoopSpans(content);
+    var recursive = findUnboundedRecursiveCalls(content);
     findSdkCalls(content).forEach(function (call) {
       var args = extractCallArgs(content, call.openParen);
-      var capped = hasCapToken(args.text, call.kind);
+      var capped = hasCapTokenWithSpread(content, args.text, call.kind);
       var inLoop = inSpans(loops, call.index);
       var label = KIND_LABEL[call.kind];
       if (inLoop) {
@@ -421,6 +562,22 @@
             label +
               " is called inside an unbounded loop or repeating timer (while(true) / for(;;) / setInterval). Even with an output cap, every iteration is a new paid request, so a stuck or adversarial loop can spend without limit.",
             "Bound the loop (max iterations / total token budget / deadline) and add a circuit breaker, in addition to setting an output-token cap on the call."
+          )
+        );
+        return;
+      }
+      if (recursive[call.index]) {
+        findings.push(
+          makeFinding(
+            "OG-COST-01",
+            filePath,
+            content,
+            call.index,
+            "HIGH",
+            "MEDIUM",
+            label +
+              " is called inside a self-recursive function with no numeric bound in the code. How many paid calls happen is decided by runtime data (e.g. model output), so spend can repeat without a code-level limit.",
+            "Add an explicit recursion budget (max rounds / depth counter checked against a numeric limit) and a total token budget, in addition to the per-call output cap."
           )
         );
         return;
@@ -544,11 +701,60 @@
     }
     return handlers;
   }
+  // ROUND-4 EXPERIMENT A (limit 2, auth-bad-13): a guard call whose
+  // result is discarded does not enforce anything for value-returning
+  // guards (auth(), getServerSession(), ...). A guard occurrence counts
+  // only when it is NOT a bare expression statement: it must be
+  // assigned, returned, used in a condition, passed as an argument, or
+  // otherwise consumed. Deliberately narrow: applies only when the
+  // statement containing the call consists of nothing but an optional
+  // `await` before the call and a `;` right after its closing paren.
+  // Guards whose names conventionally mean "enforce or throw/redirect"
+  // (requireAuth, validateSession, checkAuth, withAuth) are exempt from
+  // the discarded-result check: for them a bare call IS the enforcement.
+  // The check applies only to value-returning getters whose result the
+  // caller must inspect: auth, getServerSession, getSession,
+  // currentUser, getToken, isAuthenticated.
+  var DISCARDED_CHECK_NAMES = {};
+  ["auth", "getServerSession", "getSession", "currentUser", "getToken", "isAuthenticated"].forEach(
+    function (n) { DISCARDED_CHECK_NAMES[n] = true; }
+  );
+  function guardCallEnforced(text, matchIndex, matchText) {
+    var nameMatch = /^[A-Za-z_$][\w$]*/.exec(matchText);
+    if (nameMatch && !DISCARDED_CHECK_NAMES[nameMatch[0]]) return true;
+    // Statement start: just after the previous ; { } boundary.
+    var s = matchIndex - 1;
+    while (s >= 0 && text[s] !== ";" && text[s] !== "{" && text[s] !== "}") s--;
+    var prefix = text.slice(s + 1, matchIndex).trim();
+    if (prefix !== "" && prefix !== "await") return true; // result is consumed somehow
+    // Bare statement so far. If this occurrence is not a call (e.g. the
+    // `clerk` identifier), conservatively treat it as a guard clue.
+    var openRel = text.slice(matchIndex).indexOf("(");
+    if (openRel === -1) return true;
+    var openIdx = matchIndex + openRel;
+    // The token between match start and '(' must be just the guard name.
+    if (!/^[A-Za-z_$][\w$]*\s*$/.test(text.slice(matchIndex, openIdx))) return true;
+    var close = findMatching(text, openIdx, "(", ")");
+    if (close === -1) return true;
+    var j = close + 1;
+    while (j < text.length && /\s/.test(text[j])) j++;
+    // Discarded iff the call is immediately terminated by ';' or by the
+    // end of the enclosing text.
+    return !(j >= text.length || text[j] === ";");
+  }
+  function firstEnforcedGuardIndex(text) {
+    var re = new RegExp(GUARD_TOKEN_RE.source, "gi");
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      if (guardCallEnforced(text, m.index, m[0])) return m.index;
+    }
+    return -1;
+  }
   function isGuarded(content, masked, body, bodyText, callsInBody) {
-    var guardMatch = GUARD_TOKEN_RE.exec(bodyText);
+    var guardIdx = firstEnforcedGuardIndex(bodyText);
     if (
-      guardMatch &&
-      (callsInBody.length === 0 || body.start + guardMatch.index < callsInBody[0].index)
+      guardIdx !== -1 &&
+      (callsInBody.length === 0 || body.start + guardIdx < callsInBody[0].index)
     ) {
       return true;
     }
@@ -562,7 +768,7 @@
       var helper = resolveIdentifierBody(content, name);
       if (!helper) continue;
       var helperText = masked.slice(helper.start, helper.end + 1);
-      if (GUARD_TOKEN_RE.test(helperText)) return true;
+      if (firstEnforcedGuardIndex(helperText) !== -1) return true;
     }
     return false;
   }
@@ -667,8 +873,129 @@
     { name: "AWS access key id (AKIA)", re: /AKIA[0-9A-Z]{16}/g }
   ];
   var PLACEHOLDER_RE = /your|example|placeholder|xxxx|dummy|fake|redacted|changeme|insert|sample/i;
+  // A-8 (evolution round 6): value-shape judgment for OG-KEY-03.
+  // A key-shaped token is not a key when the string literal holding
+  // it is a URL (a docs link whose query carries a key-shaped value)
+  // or an obvious placeholder (angle-bracketed, or a body of one
+  // repeated character such as all zeros). Only the enclosing literal
+  // is judged, so a real key elsewhere on the same line is unaffected.
+  // A token outside any string literal is never excluded by this.
+  // Fresh regex per call, and a non-global token regex: both helpers
+  // run inside the KEY_PATTERNS scan loop, so they must never touch
+  // those shared /g regexes — resetting their lastIndex mid-iteration
+  // would rewind the outer scan into a loop.
+  function enclosingLiteral(src, index) {
+    var re = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
+    var m;
+    while ((m = re.exec(src)) !== null) {
+      if (index >= m.index && index < m.index + m[0].length) {
+        return m[0].slice(1, -1);
+      }
+      if (m.index > index) break;
+    }
+    return null;
+  }
+  var ANY_KEY_TOKEN_RE =
+    /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}/;
+  function isUrlValue(value) {
+    var v = value.trim();
+    return /^https?:\/\//i.test(v) || v.indexOf("://") !== -1;
+  }
+  function keyBodyIsRepeatedChar(token) {
+    var body = token.replace(
+      /^(?:sk-(?:proj-|svcacct-)?|AIza|ghp_|github_pat_|xai-|AKIA)/,
+      ""
+    );
+    return body !== token && body.length >= 8 && /^([A-Za-z0-9_-])\1+$/.test(body);
+  }
+  function isNonKeyValue(value) {
+    var v = value.trim();
+    if (isUrlValue(v)) return true;
+    if (/^<[^>]*>$/.test(v)) return true;
+    var m = ANY_KEY_TOKEN_RE.exec(v);
+    return m !== null && keyBodyIsRepeatedChar(m[0]);
+  }
   function redact(token) {
     return token.slice(0, 7) + "…REDACTED";
+  }
+  // ROUND-4 EXPERIMENT C (limit 4, key-bad-16): constant folding of
+  // same-file string constants. Collect `const NAME = "literal"`
+  // declarations (single-line literals, name never reassigned), then
+  // evaluate `+` chains whose operands are literals or those names.
+  // A chain counts only if at least one operand is an identifier —
+  // pure literal chains are already handled by
+  // joinConcatenatedLiterals. Anything unresolved (imports, function
+  // calls, reassigned names, template interpolation) aborts the chain:
+  // this is literal folding, not dataflow analysis.
+  function splitChainOperands(span) {
+    var parts = [];
+    var cur = "";
+    var quote = null;
+    for (var i = 0; i < span.length; i++) {
+      var c = span[i];
+      if (quote) {
+        cur += c;
+        if (c === "\\") {
+          if (i + 1 < span.length) cur += span[++i];
+        } else if (c === quote) quote = null;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        cur += c;
+        continue;
+      }
+      if (c === "+") {
+        parts.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += c;
+    }
+    if (quote) return null;
+    parts.push(cur.trim());
+    return parts;
+  }
+  function findFoldedChains(content) {
+    var consts = {};
+    var declRe = /(?:^|\n)[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')[ \t]*;?/g;
+    var m;
+    while ((m = declRe.exec(content)) !== null) {
+      if (!consts.hasOwnProperty(m[1])) consts[m[1]] = m[2].slice(1, -1);
+    }
+    var names = Object.keys(consts);
+    if (names.length === 0) return [];
+    // A name that is assigned anywhere else is not a constant here.
+    for (var ni = 0; ni < names.length; ni++) {
+      var esc = names[ni].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      var assigns = content.match(new RegExp("\\b" + esc + "\\s*=[^=]", "g")) || [];
+      if (assigns.length !== 1) delete consts[names[ni]];
+    }
+    if (Object.keys(consts).length === 0) return [];
+    var out = [];
+    var operand = "(?:[A-Za-z_$][\\w$]*|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*')";
+    var chainRe = new RegExp(operand + "(?:\\s*\\+\\s*" + operand + ")+", "g");
+    while ((m = chainRe.exec(content)) !== null) {
+      var parts = splitChainOperands(m[0]);
+      if (!parts || parts.length < 2) continue;
+      var value = "";
+      var hasIdent = false;
+      var ok = true;
+      for (var pi = 0; pi < parts.length; pi++) {
+        var p = parts[pi];
+        if (/^["']/.test(p)) {
+          value += p.slice(1, -1);
+        } else if (/^[A-Za-z_$][\w$]*$/.test(p) && consts.hasOwnProperty(p)) {
+          hasIdent = true;
+          value += consts[p];
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && hasIdent) out.push({ index: m.index, value: value });
+    }
+    return out;
   }
   function scanKey(filePath, content) {
     if (isExcludedPath(filePath)) return [];
@@ -705,6 +1032,10 @@
           var lc = lineAndColumn(src, m.index);
           var lineText = srcLines[lc.line - 1] || "";
           if (PLACEHOLDER_RE.test(lineText) && /=\s*['"]?(?:your|example|placeholder)/i.test(lineText)) continue;
+          // A-8: the token's own literal is a URL or an obvious
+          // placeholder, not a key.
+          var literal = enclosingLiteral(src, m.index);
+          if (literal !== null && isNonKeyValue(literal)) continue;
           var nextPublic = isNextPublicAssignment(src, m.index, lineText);
           if (!client && !nextPublic) continue;
           var dedupeKey = lc.line + ":" + token.slice(0, 12);
@@ -728,6 +1059,46 @@
         );
         }
       });
+    });
+    // ROUND-4 EXPERIMENT C: keys assembled from same-file string
+    // constants (PART_A + PART_B). Same gating as literals: the file
+    // must be a client file, or the chain must sit in a NEXT_PUBLIC_
+    // assignment.
+    findFoldedChains(content).forEach(function (chain) {
+      if (PLACEHOLDER_RE.test(chain.value)) return;
+      // A-8: a folded value that is a URL or an obvious placeholder
+      // is not a key either.
+      if (isNonKeyValue(chain.value)) return;
+      for (var ki = 0; ki < KEY_PATTERNS.length; ki++) {
+        var entry = KEY_PATTERNS[ki];
+        entry.re.lastIndex = 0;
+        var km = entry.re.exec(chain.value);
+        if (!km) continue;
+        var lc = lineAndColumn(content, chain.index);
+        var lineText = lines[lc.line - 1] || "";
+        var nextPublic = isNextPublicAssignment(content, chain.index, lineText);
+        if (!client && !nextPublic) continue;
+        var dedupeKey = "fold:" + lc.line + ":" + km[0].slice(0, 12);
+        if (seen[dedupeKey]) continue;
+        seen[dedupeKey] = true;
+        var snippet = lineText.trim();
+        findings.push(
+          makeFinding(
+            "OG-KEY-03",
+            filePath,
+            content,
+            chain.index,
+            "HIGH",
+            "MEDIUM",
+            client
+              ? "A " + entry.name + " is assembled from string constants in this 'use client' file (" + redact(km[0]) + " after joining), so the full key is shipped to every visitor's browser and can be copied and spent by anyone."
+              : "A " + entry.name + " is assembled from string constants and assigned to a NEXT_PUBLIC_ variable. NEXT_PUBLIC_ values are inlined into the client bundle, so the key becomes public.",
+            "Remove the assembled literal, rotate the exposed key, and read it server-side from an environment variable that is not prefixed with NEXT_PUBLIC_.",
+            snippet.length > 200 ? snippet.slice(0, 200) : snippet
+          )
+        );
+        break;
+      }
     });
     return findings;
   }

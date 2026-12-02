@@ -1,9 +1,12 @@
-# BurnGate GitHub Action — DRAFT v0.1 (2026-11-27, not yet published)
+# BurnGate GitHub Action — v1 (2026-12-02, paid v1; base v0.2 2026-11-28,
+# baseline/diff mode added, evolution round 5.)
 #
 # Runs the BurnGate deterministic engine INSIDE the customer's CI runner.
 # Customer code never leaves their runner: the only network call is an
-# optional license check to the BurnGate license Worker (key + org + repo
-# only, no source code). If that call fails, the scan still runs
+# optional license check to the BurnGate Worker at burngate.dev
+# (license key + SHA-256 hash of the repo name only, no source code,
+# and only for private repos — public repos get PR comments for free
+# with no call at all). If that call fails, the scan still runs
 # (fail-open) and the report says licenseStatus UNKNOWN — a BurnGate
 # outage must never break a customer's CI.
 #
@@ -11,9 +14,8 @@
 # code is visible in the runner, so a determined user can remove the
 # check. Enforcement rests on conscience + updates/support, not DRM.
 #
-# Usage (customer workflow, after this repo is published as e.g.
-# burngate/burngate-action):
-#   - uses: burngate/burngate-action@v1
+# Usage (customer workflow; published as qkrtpal574-hub/burngate-action):
+#   - uses: qkrtpal574-hub/burngate-action@v1
 #     with:
 #       license-key: ${{ secrets.BURNGATE_LICENSE_KEY }}
 name: "BurnGate PR scan"
@@ -24,29 +26,54 @@ branding:
   color: "green"
 inputs:
   license-key:
-    description: "BurnGate license key (Creem). Without it the scan still runs locally, but no PR comment is posted and the report is marked unlicensed."
+    description: "BurnGate license key (Creem). Only needed for PRIVATE repositories — public repos get PR comments for free with no key and no server call. Without a key, a private-repo scan still runs locally, but no PR comment is posted and the report is marked unlicensed."
     required: false
     default: ""
   license-worker-url:
-    description: "License Worker base URL, e.g. https://license.burngate.dev (no trailing slash). Empty = skip the license check."
+    description: "License Worker base URL (no trailing slash). Must be https:// — a non-https or malformed URL is refused (the license key is NOT sent), the scan still runs and the status is 'unknown' (grace pass: the PR comment is still posted). Only the key and the SHA-256 hash of the repo name are sent, to /api/verify."
     required: false
-    default: ""
+    default: "https://burngate.dev"
   fail-on-high:
-    description: "Exit non-zero when at least one HIGH-severity finding exists. Default false (warn-only, per contract mode READ_ONLY_WARN)."
+    description: "Exit non-zero when at least one HIGH-severity finding exists. With baseline=true, only NEW high findings count — existing baseline debt never blocks a merge. Default false (warn-only, per contract mode READ_ONLY_WARN)."
     required: false
     default: "false"
   paths:
-    description: "Space-separated glob roots to scan, relative to the repo root. Default scans the whole repo."
+    description: "Space-separated directory roots, relative to the repo root. Used ONLY as fallback scan roots when git yields no files (e.g. shallow checkout without a base ref); git-collected files (PR diff / ls-files) are NOT filtered by this input, and glob patterns are not expanded. Default '.' (whole repo)."
     required: false
     default: "."
   report-path:
-    description: "Where to write the ScanReport JSON."
+    description: "Where to write the ScanReport JSON, relative to the workspace. A path that escapes the workspace (../, absolute) is refused and falls back to burngate-report.json in the workspace root."
     required: false
     default: "burngate-report.json"
+  baseline:
+    description: "Set to 'true' to enable baseline/diff mode (Pro). When a burngate-baseline.json exists on the base branch, PR scans cover the WHOLE repo (not just changed files), the PR comment shows only new violations up front with existing debt collapsed, resolved findings are listed, and fail-on-high counts only NEW high findings. If the scan is PARTIAL (truncated), 'resolved' is suspended. Without a baseline file on the base branch, behavior is unchanged (legacy mode)."
+    required: false
+    default: "false"
+  baseline-path:
+    description: "Path of the baseline file, relative to the repo root. In PR mode it is read from the base branch (never from the PR's own tree). Default 'burngate-baseline.json'."
+    required: false
+    default: "burngate-baseline.json"
+outputs:
+  report-path:
+    description: "Path of the ScanReport JSON that was written (echoes the report-path input)."
+    value: ${{ steps.scan.outputs.report-path }}
+  findings-count:
+    description: "Total number of findings in the scan report."
+    value: ${{ steps.scan.outputs.findings-count }}
+  status:
+    description: "Scan status from the report (e.g. COMPLETED / PARTIAL / NOT_RUN)."
+    value: ${{ steps.scan.outputs.status }}
+  new-findings-count:
+    description: "Number of NEW findings vs the baseline (baseline mode only; empty in legacy mode)."
+    value: ${{ steps.scan.outputs.new-findings-count }}
+  baseline-mode:
+    description: "Baseline mode of this run (WITH_BASELINE / NO_BASELINE; empty in legacy mode)."
+    value: ${{ steps.scan.outputs.baseline-mode }}
 runs:
   using: "composite"
   steps:
     - name: Run BurnGate scan
+      id: scan
       shell: bash
       env:
         INPUT_LICENSE_KEY: ${{ inputs.license-key }}
@@ -54,4 +81,6 @@ runs:
         INPUT_FAIL_ON_HIGH: ${{ inputs.fail-on-high }}
         INPUT_PATHS: ${{ inputs.paths }}
         INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_BASELINE_PATH: ${{ inputs.baseline-path }}
       run: node "${{ github.action_path }}/run.mjs"
