@@ -76,6 +76,7 @@ runs:
       id: scan
       shell: bash
       env:
+        GITHUB_TOKEN: ${{ github.token }}
         INPUT_LICENSE_KEY: ${{ inputs.license-key }}
         INPUT_LICENSE_WORKER_URL: ${{ inputs.license-worker-url }}
         INPUT_FAIL_ON_HIGH: ${{ inputs.fail-on-high }}
